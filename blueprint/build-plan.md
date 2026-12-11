@@ -27,7 +27,7 @@
 - [x] 5d. **Human initial placement** - an authenticated owner can choose legal initial settlement and connected-road placements for their seat; the engine validates and persists each command, then AI setup resumes until placement is complete.
 - [ ] 6. **Core turn economy** - deterministic dice rolls, resource production, private seat views, roads, settlements, cities, and bank or port trading form a legal replayable turn loop.
   - [x] 6a. **Turn sequence and production** - establish normal turn progression, deterministic dice, resource production, and owner-appropriate resource views; a roll of seven enters a versioned robber-required boundary for Feature 7 to resolve.
-  - [ ] 6b. **Core building rules** - validate and apply legal road, settlement, and city builds with their resource costs as replayable transitions.
+  - [x] 6b. **Core building rules** - validate and apply legal road, settlement, and city builds with their resource costs as replayable transitions.
   - [ ] 6c. **Bank and port trading** - validate and apply fixed-ratio bank and port exchanges as replayable transitions.
 - [ ] 7. **Robber interactions and first human turn** - resolve seven, required discards, robber movement, blocked production, and resource stealing for AI seats; add an early human core-turn pilot after those rules are ready.
   - [ ] 7a. **Robber rules and AI resolution** - apply mandatory discards, robber movement, blocked production, and resource stealing for AI turns with ordered replay events.

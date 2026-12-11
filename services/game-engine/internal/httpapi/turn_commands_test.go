@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -21,9 +22,83 @@ type turnCommandTestRequest struct {
 }
 
 type turnCommandTestCommand struct {
-	CommandType      string   `json:"command_type"`
-	ActingSeatNumber int      `json:"acting_seat_number"`
-	Payload          struct{} `json:"payload"`
+	CommandType      string          `json:"command_type"`
+	ActingSeatNumber int             `json:"acting_seat_number"`
+	Payload          json.RawMessage `json:"payload"`
+}
+
+type turnCommandTestStateV3 struct {
+	Phase            string                   `json:"phase"`
+	SeatOrder        []int                    `json:"seat_order"`
+	Round            int                      `json:"round"`
+	TurnNumber       int                      `json:"turn_number"`
+	ActiveSeatNumber int                      `json:"active_seat_number"`
+	TurnPhase        string                   `json:"turn_phase"`
+	RobberPosition   string                   `json:"robber_position"`
+	LastRoll         *turnCommandTestDiceRoll `json:"last_roll"`
+	Board            turnCommandTestBoard     `json:"board"`
+	Seats            []turnCommandTestSeat    `json:"seats"`
+	Players          []turnCommandTestPlayer  `json:"players"`
+}
+
+type turnCommandTestDiceRoll struct {
+	DieOne int `json:"die_one"`
+	DieTwo int `json:"die_two"`
+	Total  int `json:"total"`
+}
+
+type turnCommandTestBoard struct {
+	BoardSchemaVersion string                      `json:"board_schema_version"`
+	Seed               string                      `json:"seed"`
+	Ruleset            turnCommandTestBoardRuleset `json:"ruleset"`
+	Map                turnCommandTestBoardMap     `json:"map"`
+	Hexes              []json.RawMessage           `json:"hexes"`
+	Vertices           []turnCommandTestVertex     `json:"vertices"`
+	Edges              []turnCommandTestEdge       `json:"edges"`
+	Ports              []json.RawMessage           `json:"ports"`
+}
+
+type turnCommandTestBoardRuleset struct {
+	Key     string `json:"key"`
+	Version string `json:"version"`
+}
+
+type turnCommandTestBoardMap struct {
+	Key         string `json:"key"`
+	Version     string `json:"version"`
+	Orientation string `json:"orientation"`
+}
+
+type turnCommandTestVertex struct {
+	ID string `json:"id"`
+	X  int    `json:"x"`
+	Y  int    `json:"y"`
+}
+
+type turnCommandTestEdge struct {
+	ID        string    `json:"id"`
+	VertexIDs [2]string `json:"vertex_ids"`
+}
+
+type turnCommandTestSeat struct {
+	SeatNumber     int    `json:"seat_number"`
+	ControllerType string `json:"controller_type"`
+}
+
+type turnCommandTestPlayer struct {
+	SeatNumber  int                      `json:"seat_number"`
+	Resources   turnCommandTestResources `json:"resources"`
+	Settlements []string                 `json:"settlements"`
+	Roads       []string                 `json:"roads"`
+	Cities      []string                 `json:"cities"`
+}
+
+type turnCommandTestResources struct {
+	Lumber int `json:"lumber"`
+	Wool   int `json:"wool"`
+	Grain  int `json:"grain"`
+	Brick  int `json:"brick"`
+	Ore    int `json:"ore"`
 }
 
 type turnCommandTestResponse struct {
@@ -178,6 +253,267 @@ func TestTurnCommandRejectsMalformedUnsupportedAndIllegalRequests(t *testing.T) 
 	assertAPIError(t, sendTurnCommandRequest(t, handler, http.MethodPost, invalidPayload), http.StatusUnprocessableEntity, "invalid_request")
 }
 
+func TestTurnCommandAcceptsBuildCommandsAndSerializesPublicEvents(t *testing.T) {
+	tests := []struct {
+		name            string
+		commandType     string
+		payload         string
+		locationField   string
+		location        string
+		eventType       string
+		wantResources   turnCommandTestResources
+		wantSettlements []string
+		wantRoads       []string
+		wantCities      []string
+	}{
+		{
+			name:            "road",
+			commandType:     "build_road.v1",
+			payload:         `{"road_edge_id":"edge:road-extension"}`,
+			locationField:   "road_edge_id",
+			location:        "edge:road-extension",
+			eventType:       "road_built.v1",
+			wantResources:   turnCommandTestResources{Lumber: 1, Wool: 2, Grain: 2, Brick: 1, Ore: 2},
+			wantSettlements: []string{"vertex:home"},
+			wantRoads:       []string{"edge:home-road", "edge:road-extension"},
+			wantCities:      []string{},
+		},
+		{
+			name:            "settlement",
+			commandType:     "build_settlement.v1",
+			payload:         `{"settlement_vertex_id":"vertex:end"}`,
+			locationField:   "settlement_vertex_id",
+			location:        "vertex:end",
+			eventType:       "settlement_built.v1",
+			wantResources:   turnCommandTestResources{Lumber: 1, Wool: 1, Grain: 1, Brick: 1, Ore: 2},
+			wantSettlements: []string{"vertex:home", "vertex:end"},
+			wantRoads:       []string{"edge:home-road", "edge:road-extension"},
+			wantCities:      []string{},
+		},
+		{
+			name:            "city",
+			commandType:     "upgrade_city.v1",
+			payload:         `{"settlement_vertex_id":"vertex:home"}`,
+			locationField:   "settlement_vertex_id",
+			location:        "vertex:home",
+			eventType:       "city_upgraded.v1",
+			wantResources:   turnCommandTestResources{Lumber: 2, Wool: 2, Grain: 0, Brick: 2, Ore: 0},
+			wantSettlements: []string{},
+			wantRoads:       []string{"edge:home-road"},
+			wantCities:      []string{"vertex:home"},
+		},
+	}
+
+	handler := httpapi.NewHandler()
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			state := newTurnCommandBuildTestState()
+			if test.name == "settlement" {
+				state.Players[0].Roads = append(state.Players[0].Roads, "edge:road-extension")
+			}
+			if test.name == "city" {
+				state.Players[0].Resources.Ore = 3
+			}
+			stateJSON := marshalTurnCommandBuildTestState(t, state)
+			body := marshalTurnCommandTestRequestWithPayload(t, "state-v3", stateJSON, 41, test.commandType, 1, test.payload)
+
+			response := sendTurnCommandRequest(t, handler, http.MethodPost, body)
+			if response.Code != http.StatusOK {
+				t.Fatalf("build command status = %d, want %d: %s", response.Code, http.StatusOK, response.Body)
+			}
+			result := decodeTurnCommandTestResponse(t, response)
+			if result.Data.TurnCommandSchemaVersion != "1" || result.Data.ExecutionSchemaVersion != "1" || result.Data.StateSchemaVersion != "state-v3" {
+				t.Errorf("response schema versions = command %q, execution %q, state %q", result.Data.TurnCommandSchemaVersion, result.Data.ExecutionSchemaVersion, result.Data.StateSchemaVersion)
+			}
+			if result.Data.CommandType != test.commandType || result.Data.ActingSeatNumber != 1 {
+				t.Errorf("accepted command = %q by seat %d, want %q by seat 1", result.Data.CommandType, result.Data.ActingSeatNumber, test.commandType)
+			}
+			if len(result.Data.Events) != 1 {
+				t.Fatalf("event count = %d, want one", len(result.Data.Events))
+			}
+			event := result.Data.Events[0]
+			if event.Sequence != 41 || event.EventType != test.eventType || event.Visibility != "public" || event.VisibleToSeatNumber != nil {
+				t.Errorf("event = %+v, want public %s at sequence 41", event, test.eventType)
+			}
+			var payload map[string]json.RawMessage
+			if err := json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatalf("decode event payload: %v", err)
+			}
+			if len(payload) != 2 {
+				t.Fatalf("event payload keys = %v, want only seat_number and %s", payload, test.locationField)
+			}
+			var seatNumber int
+			if err := json.Unmarshal(payload["seat_number"], &seatNumber); err != nil || seatNumber != 1 {
+				t.Errorf("event seat_number = %s, error %v; want 1", payload["seat_number"], err)
+			}
+			var location string
+			if err := json.Unmarshal(payload[test.locationField], &location); err != nil || location != test.location {
+				t.Errorf("event %s = %s, error %v; want %q", test.locationField, payload[test.locationField], err, test.location)
+			}
+
+			var nextState turnCommandTestStateV3
+			if err := json.Unmarshal(result.Data.State, &nextState); err != nil {
+				t.Fatalf("decode resulting state: %v", err)
+			}
+			player := nextState.Players[0]
+			if !reflect.DeepEqual(player.Resources, test.wantResources) || !reflect.DeepEqual(player.Settlements, test.wantSettlements) || !reflect.DeepEqual(player.Roads, test.wantRoads) || !reflect.DeepEqual(player.Cities, test.wantCities) {
+				t.Errorf("result player = %+v, want resources %+v, settlements %v, roads %v, cities %v", player, test.wantResources, test.wantSettlements, test.wantRoads, test.wantCities)
+			}
+		})
+	}
+}
+
+func TestTurnCommandRejectsMalformedBuildPayloads(t *testing.T) {
+	tests := []struct {
+		name        string
+		commandType string
+		field       string
+		payload     string
+	}{
+		{name: "road missing", commandType: "build_road.v1", field: "road_edge_id", payload: `{}`},
+		{name: "road extra field", commandType: "build_road.v1", field: "road_edge_id", payload: `{"road_edge_id":"edge:road-extension","extra":true}`},
+		{name: "road duplicate field", commandType: "build_road.v1", field: "road_edge_id", payload: `{"road_edge_id":"edge:road-extension","road_edge_id":"edge:home-road"}`},
+		{name: "road wrong field name", commandType: "build_road.v1", field: "road_edge_id", payload: `{"ROAD_EDGE_ID":"edge:road-extension"}`},
+		{name: "road wrong type", commandType: "build_road.v1", field: "road_edge_id", payload: `{"road_edge_id":7}`},
+		{name: "road empty ID", commandType: "build_road.v1", field: "road_edge_id", payload: `{"road_edge_id":""}`},
+		{name: "settlement missing", commandType: "build_settlement.v1", field: "settlement_vertex_id", payload: `{}`},
+		{name: "settlement extra field", commandType: "build_settlement.v1", field: "settlement_vertex_id", payload: `{"settlement_vertex_id":"vertex:end","extra":true}`},
+		{name: "settlement wrong type", commandType: "build_settlement.v1", field: "settlement_vertex_id", payload: `{"settlement_vertex_id":7}`},
+		{name: "settlement empty ID", commandType: "build_settlement.v1", field: "settlement_vertex_id", payload: `{"settlement_vertex_id":""}`},
+		{name: "city missing", commandType: "upgrade_city.v1", field: "settlement_vertex_id", payload: `{}`},
+		{name: "city extra field", commandType: "upgrade_city.v1", field: "settlement_vertex_id", payload: `{"settlement_vertex_id":"vertex:home","extra":true}`},
+		{name: "city wrong type", commandType: "upgrade_city.v1", field: "settlement_vertex_id", payload: `{"settlement_vertex_id":7}`},
+		{name: "city empty ID", commandType: "upgrade_city.v1", field: "settlement_vertex_id", payload: `{"settlement_vertex_id":""}`},
+	}
+
+	handler := httpapi.NewHandler()
+	stateJSON := marshalTurnCommandBuildTestState(t, newTurnCommandBuildTestState())
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			body := marshalTurnCommandTestRequestWithPayload(t, "state-v3", stateJSON, 41, test.commandType, 1, test.payload)
+			assertAPIError(t, sendTurnCommandRequest(t, handler, http.MethodPost, body), http.StatusUnprocessableEntity, "invalid_request")
+		})
+	}
+}
+
+func TestTurnCommandRejectsUnknownBuildLocations(t *testing.T) {
+	tests := []struct {
+		name        string
+		commandType string
+		payload     string
+	}{
+		{name: "road edge", commandType: "build_road.v1", payload: `{"road_edge_id":"edge:missing"}`},
+		{name: "settlement vertex", commandType: "build_settlement.v1", payload: `{"settlement_vertex_id":"vertex:missing"}`},
+		{name: "city vertex", commandType: "upgrade_city.v1", payload: `{"settlement_vertex_id":"vertex:missing"}`},
+	}
+	handler := httpapi.NewHandler()
+	stateJSON := marshalTurnCommandBuildTestState(t, newTurnCommandBuildTestState())
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			body := marshalTurnCommandTestRequestWithPayload(t, "state-v3", stateJSON, 41, test.commandType, 1, test.payload)
+			assertAPIError(t, sendTurnCommandRequest(t, handler, http.MethodPost, body), http.StatusUnprocessableEntity, "illegal_build")
+		})
+	}
+}
+
+func TestTurnCommandRejectsBuildCommandsForWrongSeatOrPhase(t *testing.T) {
+	handler := httpapi.NewHandler()
+	t.Run("wrong seat", func(t *testing.T) {
+		stateJSON := marshalTurnCommandBuildTestState(t, newTurnCommandBuildTestState())
+		body := marshalTurnCommandTestRequestWithPayload(t, "state-v3", stateJSON, 41, "build_road.v1", 2, `{"road_edge_id":"edge:road-extension"}`)
+		assertAPIError(t, sendTurnCommandRequest(t, handler, http.MethodPost, body), http.StatusUnprocessableEntity, "wrong_active_seat")
+	})
+	t.Run("wrong phase", func(t *testing.T) {
+		state := newTurnCommandBuildTestState()
+		state.TurnPhase = "awaiting_roll"
+		state.LastRoll = nil
+		stateJSON := marshalTurnCommandBuildTestState(t, state)
+		body := marshalTurnCommandTestRequestWithPayload(t, "state-v3", stateJSON, 41, "build_road.v1", 1, `{"road_edge_id":"edge:road-extension"}`)
+		assertAPIError(t, sendTurnCommandRequest(t, handler, http.MethodPost, body), http.StatusUnprocessableEntity, "invalid_turn_phase")
+	})
+	t.Run("AI-controlled seat", func(t *testing.T) {
+		state := newTurnCommandBuildTestState()
+		state.Seats[0].ControllerType = "ai"
+		stateJSON := marshalTurnCommandBuildTestState(t, state)
+		body := marshalTurnCommandTestRequestWithPayload(t, "state-v3", stateJSON, 41, "build_road.v1", 1, `{"road_edge_id":"edge:road-extension"}`)
+		assertAPIError(t, sendTurnCommandRequest(t, handler, http.MethodPost, body), http.StatusUnprocessableEntity, "active_seat_not_human")
+	})
+}
+
+func TestTurnCommandRejectsUnsupportedCommandTypes(t *testing.T) {
+	handler := httpapi.NewHandler()
+	stateJSON := marshalTurnCommandBuildTestState(t, newTurnCommandBuildTestState())
+	body := marshalTurnCommandTestRequestWithPayload(t, "state-v3", stateJSON, 41, "trade.v1", 1, `{}`)
+	assertAPIError(t, sendTurnCommandRequest(t, handler, http.MethodPost, body), http.StatusUnprocessableEntity, "unsupported_turn_command")
+}
+
+func newTurnCommandBuildTestState() turnCommandTestStateV3 {
+	return turnCommandTestStateV3{
+		Phase:            "normal_turn",
+		SeatOrder:        []int{1, 2, 3},
+		Round:            1,
+		TurnNumber:       1,
+		ActiveSeatNumber: 1,
+		TurnPhase:        "action",
+		RobberPosition:   "hex:desert",
+		LastRoll:         &turnCommandTestDiceRoll{DieOne: 1, DieTwo: 1, Total: 2},
+		Board: turnCommandTestBoard{
+			BoardSchemaVersion: "1",
+			Seed:               "2",
+			Ruleset:            turnCommandTestBoardRuleset{Key: "base", Version: "1.0.0"},
+			Map:                turnCommandTestBoardMap{Key: "standard", Version: "1.0.0", Orientation: "pointy"},
+			Hexes:              []json.RawMessage{},
+			Vertices: []turnCommandTestVertex{
+				{ID: "vertex:home"},
+				{ID: "vertex:step"},
+				{ID: "vertex:end"},
+			},
+			Edges: []turnCommandTestEdge{
+				{ID: "edge:home-road", VertexIDs: [2]string{"vertex:home", "vertex:step"}},
+				{ID: "edge:road-extension", VertexIDs: [2]string{"vertex:step", "vertex:end"}},
+			},
+			Ports: []json.RawMessage{},
+		},
+		Seats: []turnCommandTestSeat{
+			{SeatNumber: 1, ControllerType: "human"},
+			{SeatNumber: 2, ControllerType: "ai"},
+			{SeatNumber: 3, ControllerType: "ai"},
+		},
+		Players: []turnCommandTestPlayer{
+			{
+				SeatNumber:  1,
+				Resources:   turnCommandTestResources{Lumber: 2, Wool: 2, Grain: 2, Brick: 2, Ore: 2},
+				Settlements: []string{"vertex:home"},
+				Roads:       []string{"edge:home-road"},
+				Cities:      []string{},
+			},
+			{
+				SeatNumber:  2,
+				Resources:   turnCommandTestResources{},
+				Settlements: []string{},
+				Roads:       []string{},
+				Cities:      []string{},
+			},
+			{
+				SeatNumber:  3,
+				Resources:   turnCommandTestResources{},
+				Settlements: []string{},
+				Roads:       []string{},
+				Cities:      []string{},
+			},
+		},
+	}
+}
+
+func marshalTurnCommandBuildTestState(t *testing.T, state turnCommandTestStateV3) json.RawMessage {
+	t.Helper()
+	encoded, err := json.Marshal(state)
+	if err != nil {
+		t.Fatalf("marshal build test state: %v", err)
+	}
+	return encoded
+}
+
 type turnCommandSetupFixture struct {
 	State             json.RawMessage
 	NextEventSequence int
@@ -259,8 +595,29 @@ func marshalTurnCommandTestRequest(t *testing.T, schema string, state json.RawMe
 		Command: turnCommandTestCommand{
 			CommandType:      commandType,
 			ActingSeatNumber: actingSeat,
+			Payload:          json.RawMessage(`{}`),
 		},
 	}
+	return marshalTurnCommandTestRequestValue(t, request)
+}
+
+func marshalTurnCommandTestRequestWithPayload(t *testing.T, schema string, state json.RawMessage, sequence int, commandType string, actingSeat int, payload string) string {
+	t.Helper()
+	request := turnCommandTestRequest{
+		StateSchemaVersion: schema,
+		State:              state,
+		NextEventSequence:  sequence,
+		Command: turnCommandTestCommand{
+			CommandType:      commandType,
+			ActingSeatNumber: actingSeat,
+			Payload:          json.RawMessage(payload),
+		},
+	}
+	return marshalTurnCommandTestRequestValue(t, request)
+}
+
+func marshalTurnCommandTestRequestValue(t *testing.T, request turnCommandTestRequest) string {
+	t.Helper()
 	body, err := json.Marshal(request)
 	if err != nil {
 		t.Fatalf("marshal turn command request: %v", err)

@@ -19,8 +19,8 @@ class TurnCommandService
      *
      * @param  array{
      *     expected_command_sequence: string,
-     *     command_type: 'roll_dice.v1'|'end_turn.v1',
-     *     payload: array<mixed>,
+     *     command_type: 'roll_dice.v1'|'end_turn.v1'|'build_road.v1'|'build_settlement.v1'|'upgrade_city.v1',
+     *     payload: array{}|array{road_edge_id: string}|array{settlement_vertex_id: string},
      *     idempotency_key: string
      * }  $request
      * @return array{outcome: 'unavailable'|'stale'|'idempotency_conflict'}|array{
@@ -59,7 +59,7 @@ class TurnCommandService
                 return $this->existingCommandResult($game, $existing, $request, $humanSeatNumber);
             }
 
-            if (! $this->isHumanCommandBoundary($game, $humanSeatNumber)) {
+            if (! $this->isHumanCommandBoundary($game, $humanSeatNumber, $request['command_type'])) {
                 return ['outcome' => 'unavailable'];
             }
 
@@ -74,7 +74,7 @@ class TurnCommandService
                 'command' => [
                     'command_type' => $request['command_type'],
                     'acting_seat_number' => $humanSeatNumber,
-                    'payload' => (object) [],
+                    'payload' => (object) $request['payload'],
                 ],
             ]);
             $data = $engineResponse['data'];
@@ -91,7 +91,7 @@ class TurnCommandService
                 'idempotency_key' => $request['idempotency_key'],
                 'acting_seat_number' => $humanSeatNumber,
                 'command_type' => $request['command_type'],
-                'payload' => [],
+                'payload' => $request['payload'],
                 'decision_metadata' => null,
                 'accepted_at' => $acceptedAt,
             ]);
@@ -150,7 +150,7 @@ class TurnCommandService
     {
         if ($existing->command_type !== $request['command_type']
             || $existing->acting_seat_number !== $humanSeatNumber
-            || $existing->payload !== []
+            || $existing->payload !== $request['payload']
             || $request['expected_command_sequence'] !== (string) ($existing->sequence - 1)) {
             return ['outcome' => 'idempotency_conflict'];
         }
@@ -212,7 +212,7 @@ class TurnCommandService
         return $ownerSeat === null ? null : $humanSeatNumber;
     }
 
-    private function isHumanCommandBoundary(Game $game, int $humanSeatNumber): bool
+    private function isHumanCommandBoundary(Game $game, int $humanSeatNumber, string $commandType): bool
     {
         $state = $game->current_state;
 
@@ -221,7 +221,8 @@ class TurnCommandService
         }
 
         if ($game->state_schema_version === 'state-v2') {
-            if ($game->lifecycle_status !== 'running'
+            if (in_array($commandType, ['build_road.v1', 'build_settlement.v1', 'upgrade_city.v1'], true)
+                || $game->lifecycle_status !== 'running'
                 || ($state['phase'] ?? null) !== 'turn_ready'
                 || ($state['active_seat_number'] ?? null) !== 0
                 || ! is_array($state['seat_order'] ?? null)

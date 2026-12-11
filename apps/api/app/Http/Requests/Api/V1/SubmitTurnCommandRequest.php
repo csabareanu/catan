@@ -25,14 +25,27 @@ class SubmitTurnCommandRequest extends FormRequest
      */
     public function rules(): array
     {
+        $locationField = match ($this->input('command_type')) {
+            'build_road.v1' => 'road_edge_id',
+            'build_settlement.v1', 'upgrade_city.v1' => 'settlement_vertex_id',
+            default => null,
+        };
+        $payloadRules = $locationField === null
+            ? ['bail', 'present', 'array', 'size:0']
+            : ['bail', 'present', 'array:'.$locationField, 'size:1'];
+        $locationRules = $locationField === null
+            ? []
+            : ['payload.'.$locationField => ['bail', 'required', 'string', 'not_regex:/\A[\p{Z}\h\v]*\z/u']];
+
         return [
             'expected_command_sequence' => [
                 'bail',
                 'required',
                 ...CanonicalNonNegativeInt64String::rules(),
             ],
-            'command_type' => ['bail', 'required', 'string', 'in:roll_dice.v1,end_turn.v1'],
-            'payload' => ['bail', 'present', 'array', 'size:0'],
+            'command_type' => ['bail', 'required', 'string', 'in:roll_dice.v1,end_turn.v1,build_road.v1,build_settlement.v1,upgrade_city.v1'],
+            'payload' => $payloadRules,
+            ...$locationRules,
             'idempotency_key' => ['bail', 'required', 'string', 'min:1', 'max:255'],
             'state' => ['prohibited'],
             'game_state' => ['prohibited'],

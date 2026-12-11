@@ -1,5 +1,6 @@
 import { devices, expect, test } from '@playwright/test'
 import { isBoardData } from '../src/features/board/boardApi'
+import { isRecord } from '../src/lib/apiClient'
 import type { ReplayEvent, ReplayResponse } from '../src/features/replay/replayApi'
 import standardBoard from './fixtures/standard-board.json' with { type: 'json' }
 
@@ -219,6 +220,72 @@ test('renders public normal-turn metadata and the owner resources with readable 
 
   await expect(page.locator(`[data-board-settlement-id="${settlementID}"]`)).toBeVisible()
   await expect(page.locator(`[data-board-road-edge-id="${roadID}"]`)).toBeVisible()
+})
+
+test('renders cities and describes public build history in both board appearances', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const response = buildReplayResponse()
+  await page.route('**/api/v1/games/82/replay', (route) =>
+    route.fulfill({ status: 200, json: response }),
+  )
+
+  await page.goto('/games/82/observe')
+
+  const cityID = boardData().vertices[0]?.id
+  const existingRoadID = boardData().edges[0]?.id
+  const builtRoadID = boardData().edges[3]?.id
+  const existingSettlementID = boardData().vertices[1]?.id
+  const builtSettlementID = boardData().vertices[4]?.id
+
+  if (!cityID || !existingRoadID || !builtRoadID || !existingSettlementID || !builtSettlementID) {
+    throw new Error('The board fixture must include distinct city, road, and settlement positions.')
+  }
+
+  const board = page.locator('.board-svg')
+  const city = page.locator(`[data-board-city-id="${cityID}"]`)
+  const road = page.locator(`[data-board-road-edge-id="${builtRoadID}"]`)
+  const settlement = page.locator(`[data-board-settlement-id="${builtSettlementID}"]`)
+
+  await expect(board).toHaveAttribute('data-board-appearance', 'classic')
+  await expect(city).toHaveAttribute('data-seat-number', '1')
+  await expect(city.locator('.board-setup-city')).toBeVisible()
+  await expect(page.locator(`[data-board-settlement-id="${cityID}"]`)).toHaveCount(0)
+  await expect(page.locator(`[data-board-road-edge-id="${existingRoadID}"]`)).toBeVisible()
+  await expect(road).toBeVisible()
+  await expect(page.locator(`[data-board-settlement-id="${existingSettlementID}"]`)).toBeVisible()
+  await expect(settlement).toHaveAttribute('data-seat-number', '2')
+  await expect(settlement).toBeVisible()
+
+  await expect(page.locator('.observer-history-event strong')).toHaveText([
+    'Turn Started',
+    'Dice Rolled',
+    'Resources Produced',
+    'Road Built',
+    'Settlement Built',
+    'City Upgraded',
+  ])
+  await expect(page.locator('.observer-history-event p')).toHaveText([
+    'Ada Player began round 2, turn 5.',
+    'Ada Player rolled 2 + 3 = 5.',
+    'You gained 1 Lumber and 1 Grain.',
+    `Ada Player built a road on ${builtRoadID}.`,
+    `AI 2 built a settlement at ${builtSettlementID}.`,
+    `Ada Player upgraded a settlement to a city at ${cityID}.`,
+  ])
+  await expect(page.locator('.observer-history-event').filter({ hasText: '9999' })).toHaveCount(0)
+
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  const settings = page.getByRole('dialog', { name: 'Settings', exact: true })
+  await settings.getByRole('radio', { name: 'Illustrated', exact: true }).check()
+  await settings.getByRole('button', { name: 'Done', exact: true }).click()
+
+  await expect(board).toHaveAttribute('data-board-appearance', 'illustrated')
+  await expect(city).toBeVisible()
+  await expect(city.locator('.board-setup-city-window').first()).toHaveCSS('opacity', '1')
+  await expect(page.locator(`[data-board-road-edge-id="${existingRoadID}"]`)).toBeVisible()
+  await expect(road).toBeVisible()
+  await expect(page.locator(`[data-board-settlement-id="${existingSettlementID}"]`)).toBeVisible()
+  await expect(settlement).toBeVisible()
 })
 
 test('describes an ended turn and the next active seat from a state-v3 frame', async ({ page }) => {
@@ -1792,6 +1859,74 @@ function normalTurnReplayResponse(): ReplayResponse {
     seat_number: 1,
     resources: { lumber: 5, wool: 3, grain: 3, brick: 1, ore: 0 },
   }
+
+  return response
+}
+
+function buildReplayResponse(): ReplayResponse {
+  const response = normalTurnReplayResponse()
+  const frame = response.frame
+
+  if (!frame || !Array.isArray(frame.public_state.players)) {
+    throw new Error('The build replay fixture must include public state-v3 players.')
+  }
+
+  const players = frame.public_state.players
+  const humanPlayer = players.find((player) => isRecord(player) && player.seat_number === 1)
+  const secondPlayer = players.find((player) => isRecord(player) && player.seat_number === 2)
+  const cityVertexID = isRecord(humanPlayer) && Array.isArray(humanPlayer.settlements)
+    ? humanPlayer.settlements.find((id): id is string => typeof id === 'string')
+    : null
+  const builtRoadID = boardData().edges[3]?.id
+  const builtSettlementID = boardData().vertices[4]?.id
+
+  if (
+    !isRecord(humanPlayer) ||
+    !Array.isArray(humanPlayer.settlements) ||
+    !Array.isArray(humanPlayer.roads) ||
+    !isRecord(secondPlayer) ||
+    !Array.isArray(secondPlayer.settlements) ||
+    typeof cityVertexID !== 'string' ||
+    !builtRoadID ||
+    !builtSettlementID
+  ) {
+    throw new Error('The build replay fixture must include distinct public structure positions.')
+  }
+
+  humanPlayer.settlements = humanPlayer.settlements.filter((id) => id !== cityVertexID)
+  humanPlayer.cities = [cityVertexID]
+  humanPlayer.roads = [...humanPlayer.roads, builtRoadID]
+  secondPlayer.settlements = [...secondPlayer.settlements, builtSettlementID]
+
+  response.events.push(
+    {
+      sequence: '4',
+      event_type: 'road_built.v1',
+      payload: { seat_number: 1, road_edge_id: builtRoadID },
+      occurred_at: user.created_at,
+    },
+    {
+      sequence: '5',
+      event_type: 'settlement_built.v1',
+      payload: { seat_number: 2, settlement_vertex_id: builtSettlementID },
+      occurred_at: user.created_at,
+    },
+    {
+      sequence: '6',
+      event_type: 'city_upgraded.v1',
+      payload: {
+        seat_number: 1,
+        settlement_vertex_id: cityVertexID,
+        private_resources: { lumber: 9999, ore: 9999 },
+      },
+      occurred_at: user.created_at,
+    },
+  )
+  response.event_cursor.returned_through_sequence = '6'
+  response.snapshot_index[0]!.command_sequence = '8'
+  response.snapshot_index[0]!.event_sequence = '6'
+  frame.command_sequence = '8'
+  frame.event_sequence = '6'
 
   return response
 }

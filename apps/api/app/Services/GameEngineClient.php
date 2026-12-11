@@ -139,13 +139,17 @@ class GameEngineClient
     }
 
     /**
-     * Apply one versioned roll or end-turn command through the stateless Go service.
+     * Apply one versioned turn command through the stateless Go service.
      *
      * @param  array{
      *     state_schema_version: 'state-v2'|'state-v3',
      *     state: array<string, mixed>,
      *     next_event_sequence: int,
-     *     command: array{command_type: 'roll_dice.v1'|'end_turn.v1', acting_seat_number: int, payload: object}
+     *     command: array{
+     *         command_type: 'roll_dice.v1'|'end_turn.v1'|'build_road.v1'|'build_settlement.v1'|'upgrade_city.v1',
+     *         acting_seat_number: int,
+     *         payload: object
+     *     }
      * }  $payload
      * @return array<string, mixed>
      */
@@ -188,19 +192,113 @@ class GameEngineClient
             || ! is_int($payload['next_event_sequence'] ?? null)
             || $payload['next_event_sequence'] < 1
             || ! is_array($command)
-            || ! in_array($command['command_type'] ?? null, ['roll_dice.v1', 'end_turn.v1'], true)
+            || ! $this->isTurnCommandPayload($command['command_type'] ?? null, $command['payload'] ?? null)
             || ! is_int($command['acting_seat_number'] ?? null)
-            || ! is_object($command['payload'] ?? null)
-            || get_object_vars($command['payload']) !== []
+            || (($payload['state_schema_version'] ?? null) === 'state-v2'
+                && ($command['command_type'] ?? null) !== 'roll_dice.v1')
             || ($data['command_type'] ?? null) !== ($command['command_type'] ?? null)
             || ($data['acting_seat_number'] ?? null) !== ($command['acting_seat_number'] ?? null)
             || ($data['state_schema_version'] ?? null) !== 'state-v3'
             || ! $this->isTurnState($state, $sourceState, $responseData, $expectedSeats)
-            || ! $this->isTurnEventList($events, $payload['next_event_sequence'], count($expectedSeats))) {
+            || ! $this->isTurnEventList($events, $payload['next_event_sequence'], count($expectedSeats))
+            || ! $this->isTurnBuildResponseConsistent($command, $sourceState, $state, $events)) {
             return false;
         }
 
         return true;
+    }
+
+    private function isTurnCommandPayload(mixed $commandType, mixed $commandPayload): bool
+    {
+        if (! is_string($commandType) || ! is_object($commandPayload)) {
+            return false;
+        }
+
+        $fields = get_object_vars($commandPayload);
+
+        return match ($commandType) {
+            'roll_dice.v1', 'end_turn.v1' => $fields === [],
+            'build_road.v1' => array_keys($fields) === ['road_edge_id']
+                && is_string($fields['road_edge_id'] ?? null)
+                && trim($fields['road_edge_id']) !== '',
+            'build_settlement.v1', 'upgrade_city.v1' => array_keys($fields) === ['settlement_vertex_id']
+                && is_string($fields['settlement_vertex_id'] ?? null)
+                && trim($fields['settlement_vertex_id']) !== '',
+            default => false,
+        };
+    }
+
+    private function isTurnBuildResponseConsistent(array $command, array $sourceState, mixed $state, mixed $events): bool
+    {
+        $build = match ($command['command_type'] ?? null) {
+            'build_road.v1' => ['event_type' => 'road_built.v1', 'location_field' => 'road_edge_id', 'structure_field' => 'roads'],
+            'build_settlement.v1' => ['event_type' => 'settlement_built.v1', 'location_field' => 'settlement_vertex_id', 'structure_field' => 'settlements'],
+            'upgrade_city.v1' => ['event_type' => 'city_upgraded.v1', 'location_field' => 'settlement_vertex_id', 'structure_field' => 'cities'],
+            default => null,
+        };
+
+        if ($build === null) {
+            foreach ($events as $event) {
+                if (is_array($event)
+                    && in_array($event['event_type'] ?? null, ['road_built.v1', 'settlement_built.v1', 'city_upgraded.v1'], true)) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        if (! is_array($state) || ! is_array($events) || count($events) !== 1) {
+            return false;
+        }
+
+        $event = $events[0] ?? null;
+        $eventPayload = is_array($event) ? ($event['payload'] ?? null) : null;
+        $commandPayload = $command['payload'] ?? null;
+        $commandFields = is_object($commandPayload) ? get_object_vars($commandPayload) : [];
+        $locationField = $build['location_field'];
+        $locationId = $commandFields[$locationField] ?? null;
+        $actingSeatNumber = $command['acting_seat_number'] ?? null;
+
+        if (! is_array($event)
+            || ($event['event_type'] ?? null) !== $build['event_type']
+            || ! is_array($eventPayload)
+            || count($eventPayload) !== 2
+            || ($eventPayload['seat_number'] ?? null) !== $actingSeatNumber
+            || ($eventPayload[$locationField] ?? null) !== $locationId) {
+            return false;
+        }
+
+        $sourcePlayer = $this->turnPlayerForSeat($sourceState['players'] ?? null, $actingSeatNumber);
+        $resultPlayer = $this->turnPlayerForSeat($state['players'] ?? null, $actingSeatNumber);
+        $structureField = $build['structure_field'];
+        if ($sourcePlayer === null || $resultPlayer === null
+            || ! is_array($sourcePlayer[$structureField] ?? null)
+            || ! is_array($resultPlayer[$structureField] ?? null)
+            || ! in_array($locationId, $resultPlayer[$structureField], true)) {
+            return false;
+        }
+
+        if ($command['command_type'] === 'upgrade_city.v1') {
+            return ! in_array($locationId, $resultPlayer['settlements'] ?? [], true);
+        }
+
+        return true;
+    }
+
+    private function turnPlayerForSeat(mixed $players, int $seatNumber): ?array
+    {
+        if (! is_array($players)) {
+            return null;
+        }
+
+        foreach ($players as $player) {
+            if (is_array($player) && ($player['seat_number'] ?? null) === $seatNumber) {
+                return $player;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -335,6 +433,9 @@ class GameEngineClient
             'dice_rolled.v1',
             'resources_produced.v1',
             'robber_required.v1',
+            'road_built.v1',
+            'settlement_built.v1',
+            'city_upgraded.v1',
         ];
 
         foreach ($events as $index => $event) {
@@ -368,6 +469,21 @@ class GameEngineClient
 
             if ($visibility !== 'public' || $visibleSeat !== null) {
                 return false;
+            }
+
+            if (in_array($eventType, ['road_built.v1', 'settlement_built.v1', 'city_upgraded.v1'], true)) {
+                $locationField = match ($eventType) {
+                    'road_built.v1' => 'road_edge_id',
+                    default => 'settlement_vertex_id',
+                };
+
+                if (count($payload) !== 2
+                    || ! is_string($payload[$locationField] ?? null)
+                    || trim($payload[$locationField]) === '') {
+                    return false;
+                }
+
+                continue;
             }
 
             if (in_array($eventType, ['turn_started.v1', 'turn_ended.v1'], true)
@@ -754,7 +870,13 @@ class GameEngineClient
             if ($rejectTurnCommand
                 && $response->status() === 422
                 && is_array($body)
-                && in_array($body['error']['code'] ?? null, ['wrong_active_seat', 'invalid_turn_phase'], true)) {
+                && in_array($body['error']['code'] ?? null, [
+                    'wrong_active_seat',
+                    'invalid_turn_phase',
+                    'active_seat_not_human',
+                    'unsupported_turn_command',
+                    'illegal_build',
+                ], true)) {
                 throw new TurnCommandRejected($body['error']['code']);
             }
 

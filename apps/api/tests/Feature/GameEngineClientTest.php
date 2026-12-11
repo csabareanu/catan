@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Exceptions\GameEngineProtocolException;
 use App\Exceptions\GameEngineUnavailable;
+use App\Exceptions\TurnCommandRejected;
 use App\Services\GameEngineClient;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request as ClientRequest;
@@ -218,6 +219,62 @@ class GameEngineClientTest extends TestCase
         $this->expectExceptionMessage('The game engine could not be reached.');
 
         app(GameEngineClient::class)->bootstrapRun($this->bootstrapPayload());
+    }
+
+    public function test_it_forwards_road_build_command_and_accepts_its_public_event(): void
+    {
+        $this->assertBuildTurnCommandAccepted('build_road.v1', 'road_edge_id', 'edge:requested');
+    }
+
+    public function test_it_forwards_settlement_build_command_and_accepts_its_public_event(): void
+    {
+        $this->assertBuildTurnCommandAccepted('build_settlement.v1', 'settlement_vertex_id', 'vertex:requested');
+    }
+
+    public function test_it_forwards_city_upgrade_command_and_accepts_its_public_event(): void
+    {
+        $this->assertBuildTurnCommandAccepted('upgrade_city.v1', 'settlement_vertex_id', 'vertex:home');
+    }
+
+    public function test_it_rejects_a_build_response_that_names_a_different_location(): void
+    {
+        $payload = $this->turnCommandPayload('build_road.v1', 'road_edge_id', 'edge:requested');
+        $engineResponse = $this->turnCommandResponse($payload);
+        $engineResponse['data']['events'][0]['payload']['road_edge_id'] = 'edge:other';
+        $this->assertBuildResponseRejected($payload, $engineResponse);
+    }
+
+    public function test_it_rejects_a_build_response_when_state_omits_the_requested_structure(): void
+    {
+        $payload = $this->turnCommandPayload('build_road.v1', 'road_edge_id', 'edge:requested');
+        $engineResponse = $this->turnCommandResponse($payload);
+        $engineResponse['data']['state']['players'][0]['roads'] = [];
+
+        $this->assertBuildResponseRejected($payload, $engineResponse);
+    }
+
+    public function test_it_rejects_resource_data_in_a_public_build_event(): void
+    {
+        $payload = $this->turnCommandPayload('build_road.v1', 'road_edge_id', 'edge:requested');
+        $engineResponse = $this->turnCommandResponse($payload);
+        $engineResponse['data']['events'][0]['payload']['resources'] = ['lumber' => 1];
+
+        $this->assertBuildResponseRejected($payload, $engineResponse);
+    }
+
+    public function test_it_classifies_illegal_build_responses_as_rejected_turn_commands(): void
+    {
+        Http::fake([
+            'http://127.0.0.1:8080/v1/turns/command' => Http::response([
+                'error' => ['code' => 'illegal_build', 'message' => 'The build is illegal.'],
+            ], 422),
+        ]);
+
+        $this->expectException(TurnCommandRejected::class);
+
+        app(GameEngineClient::class)->turnCommand(
+            $this->turnCommandPayload('build_road.v1', 'road_edge_id', 'edge:requested'),
+        );
     }
 
     public function test_it_classifies_a_non_success_response_as_a_protocol_failure(): void
@@ -487,5 +544,124 @@ class GameEngineClientTest extends TestCase
                 ],
             ],
         ];
+    }
+
+    private function turnCommandPayload(string $commandType, string $locationField, string $locationId): array
+    {
+        $bootstrapState = $this->bootstrapResponse()['data']['state'];
+        $board = $bootstrapState['board'];
+        $board['hexes'] = [['id' => 'hex:desert']];
+        $state = [
+            'phase' => 'normal_turn',
+            'seat_order' => [1, 2, 3],
+            'round' => 1,
+            'turn_number' => 1,
+            'active_seat_number' => 1,
+            'turn_phase' => 'action',
+            'robber_position' => 'hex:desert',
+            'last_roll' => ['die_one' => 4, 'die_two' => 5, 'total' => 9],
+            'board' => $board,
+            'seats' => $bootstrapState['seats'],
+            'players' => [
+                ['seat_number' => 1, 'resources' => ['lumber' => 10, 'wool' => 10, 'grain' => 10, 'brick' => 10, 'ore' => 10], 'settlements' => ['vertex:home'], 'roads' => [], 'cities' => []],
+                ['seat_number' => 2, 'resources' => ['lumber' => 0, 'wool' => 0, 'grain' => 0, 'brick' => 0, 'ore' => 0], 'settlements' => [], 'roads' => [], 'cities' => []],
+                ['seat_number' => 3, 'resources' => ['lumber' => 0, 'wool' => 0, 'grain' => 0, 'brick' => 0, 'ore' => 0], 'settlements' => [], 'roads' => [], 'cities' => []],
+            ],
+        ];
+
+        return [
+            'state_schema_version' => 'state-v3',
+            'state' => $state,
+            'next_event_sequence' => 41,
+            'command' => [
+                'command_type' => $commandType,
+                'acting_seat_number' => 1,
+                'payload' => (object) [$locationField => $locationId],
+            ],
+        ];
+    }
+
+    private function turnCommandResponse(array $payload): array
+    {
+        $command = $payload['command'];
+        $state = $payload['state'];
+        $commandPayload = get_object_vars($command['payload']);
+        $locationField = array_key_first($commandPayload);
+        $locationId = $commandPayload[$locationField];
+        $playerIndex = array_search($command['acting_seat_number'], array_column($state['players'], 'seat_number'), true);
+        $eventType = match ($command['command_type']) {
+            'build_road.v1' => 'road_built.v1',
+            'build_settlement.v1' => 'settlement_built.v1',
+            'upgrade_city.v1' => 'city_upgraded.v1',
+        };
+        $structureField = match ($command['command_type']) {
+            'build_road.v1' => 'roads',
+            'build_settlement.v1' => 'settlements',
+            'upgrade_city.v1' => 'cities',
+        };
+
+        if ($command['command_type'] === 'upgrade_city.v1') {
+            $settlementIndex = array_search($locationId, $state['players'][$playerIndex]['settlements'], true);
+            array_splice($state['players'][$playerIndex]['settlements'], $settlementIndex, 1);
+        }
+        $state['players'][$playerIndex][$structureField][] = $locationId;
+
+        return [
+            'data' => [
+                'turn_command_schema_version' => '1',
+                'execution_schema_version' => '1',
+                'command_type' => $command['command_type'],
+                'acting_seat_number' => $command['acting_seat_number'],
+                'state_schema_version' => 'state-v3',
+                'state' => $state,
+                'events' => [[
+                    'sequence' => $payload['next_event_sequence'],
+                    'event_type' => $eventType,
+                    'payload' => ['seat_number' => $command['acting_seat_number'], $locationField => $locationId],
+                    'visibility' => 'public',
+                    'visible_to_seat_number' => null,
+                ]],
+            ],
+        ];
+    }
+
+    private function assertBuildTurnCommandAccepted(string $commandType, string $locationField, string $locationId): void
+    {
+        $payload = $this->turnCommandPayload($commandType, $locationField, $locationId);
+        $engineResponse = $this->turnCommandResponse($payload);
+        Http::preventStrayRequests();
+        Http::fake([
+            'http://127.0.0.1:8080/v1/turns/command' => Http::response($engineResponse, 200),
+        ]);
+
+        $response = app(GameEngineClient::class)->turnCommand($payload);
+
+        $this->assertSame($engineResponse, $response);
+        Http::assertSent(function (ClientRequest $request) use ($commandType, $locationField, $locationId): bool {
+            $body = json_decode($request->body());
+
+            return $request->method() === 'POST'
+                && $request->url() === 'http://127.0.0.1:8080/v1/turns/command'
+                && ($body->command->command_type ?? null) === $commandType
+                && ($body->command->acting_seat_number ?? null) === 1
+                && is_object($body->command->payload ?? null)
+                && get_object_vars($body->command->payload) === [$locationField => $locationId];
+        });
+        Http::assertSentCount(1);
+    }
+
+    private function assertBuildResponseRejected(array $payload, array $engineResponse): void
+    {
+        Http::preventStrayRequests();
+        Http::fake([
+            'http://127.0.0.1:8080/v1/turns/command' => Http::response($engineResponse, 200),
+        ]);
+
+        try {
+            app(GameEngineClient::class)->turnCommand($payload);
+            $this->fail('The malformed build response was accepted.');
+        } catch (GameEngineProtocolException $exception) {
+            $this->assertSame('The game engine returned an invalid turn command response.', $exception->getMessage());
+        }
     }
 }

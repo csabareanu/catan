@@ -3064,7 +3064,10 @@
 
 .board-setup-settlement-shadow,
 .board-setup-settlement-outline,
-.board-setup-settlement {
+.board-setup-settlement,
+.board-setup-city-shadow,
+.board-setup-city-outline,
+.board-setup-city {
   stroke-linejoin: round;
   vector-effect: non-scaling-stroke;
 }
@@ -3087,9 +3090,29 @@
   stroke-width: 1.1;
 }
 
+.board-setup-city-shadow {
+  fill: #182123;
+  stroke: #182123;
+  stroke-width: 4.8;
+}
+
+.board-setup-city-outline {
+  fill: none;
+  stroke: #fff5dc;
+  stroke-width: 3.2;
+}
+
+.board-setup-city {
+  fill: var(--board-piece-color);
+  stroke: #182123;
+  stroke-width: 1.1;
+}
+
 .board-setup-settlement-side,
 .board-setup-settlement-window,
-.board-setup-settlement-roof-detail {
+.board-setup-settlement-roof-detail,
+.board-setup-city-divider,
+.board-setup-city-window {
   opacity: 0;
 }
 
@@ -3107,6 +3130,20 @@
 }
 
 .board-setup-settlement-window {
+  fill: #fff0c2;
+  stroke: #513a24;
+  stroke-width: 0.45;
+  vector-effect: non-scaling-stroke;
+}
+
+.board-setup-city-divider {
+  fill: none;
+  stroke: #182123;
+  stroke-width: 0.7;
+  vector-effect: non-scaling-stroke;
+}
+
+.board-setup-city-window {
   fill: #fff0c2;
   stroke: #513a24;
   stroke-width: 0.45;
@@ -3320,6 +3357,31 @@
 
 .board-svg[data-board-appearance='illustrated'] .board-setup-settlement-door {
   fill: #513a24;
+}
+
+.board-svg[data-board-appearance='illustrated'] .board-setup-city-shadow {
+  fill: #513a24;
+  stroke: #513a24;
+  stroke-width: 7;
+}
+
+.board-svg[data-board-appearance='illustrated'] .board-setup-city-outline {
+  stroke: #f0dcb3;
+  stroke-width: 5.1;
+}
+
+.board-svg[data-board-appearance='illustrated'] .board-setup-city {
+  stroke: #513a24;
+  stroke-width: 1;
+}
+
+.board-svg[data-board-appearance='illustrated'] .board-setup-city-divider {
+  stroke: #513a24;
+  opacity: 0.45;
+}
+
+.board-svg[data-board-appearance='illustrated'] .board-setup-city-window {
+  opacity: 1;
 }
 
 .board-port-resource {

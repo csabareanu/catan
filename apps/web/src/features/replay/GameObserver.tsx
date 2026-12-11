@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AccessShell } from '../auth/AuthShell'
 import type { AuthenticatedUser } from '../auth/authApi'
-import { isInteger, isRecord } from '../../lib/apiClient'
+import { isInteger, isRecord, isString } from '../../lib/apiClient'
 import {
   BoardHelp,
   BoardSvg,
@@ -14,6 +14,7 @@ import {
   readSetupPlaybackEvents,
   readPublicReplayState,
   type PublicReplayState,
+  type ReplayPlayerStructures,
   type SetupPlaybackEvent,
   type SetupPlayerStructures,
 } from './publicReplayState'
@@ -375,7 +376,7 @@ function ObserverContent({
   const setupPlaybackEventBySequence = new Map(
     setupPlaybackEvents.map((event) => [event.sequence, event]),
   )
-  const visibleSetupPlayers = setupPlaybackCount === null
+  const visibleSetupPlayers: ReplayPlayerStructures[] = setupPlaybackCount === null
     ? publicState.players
     : getSetupPlayersAtPlaybackPosition(setupPlaybackEvents, visibleSetupPlaybackCount ?? 0)
   const mostRecentPlacementEvent = latestSetupEvent?.kind === 'settlement' || latestSetupEvent?.kind === 'road'
@@ -394,6 +395,7 @@ function ObserverContent({
         ownerLabel: seatDisplayName(seat.label, seat.seat_number),
         color: playerColorClass(seat.seat_number, seat.controller_type),
         settlementVertexIDs: player.settlements,
+        cityVertexIDs: player.cities ?? [],
         roadEdgeIDs: player.roads,
         recentSettlementVertexIDs: mostRecentPlacementEvent?.kind === 'settlement' &&
           mostRecentPlacementEvent.seatNumber === player.seatNumber &&
@@ -1677,6 +1679,9 @@ function eventLabel(eventType: string): string {
     'initial_road_placed.v1': 'Initial road placed',
     'initial_resources_granted.v1': 'Starting resources granted',
     'initial_placement_completed.v1': 'Initial placement completed',
+    'road_built.v1': 'Road Built',
+    'settlement_built.v1': 'Settlement Built',
+    'city_upgraded.v1': 'City Upgraded',
   }
 
   if (labels[eventType]) {
@@ -1709,6 +1714,30 @@ function eventDescription(
         seatNumber,
       )
     : 'A player'
+
+  if (eventType === 'road_built.v1') {
+    const roadEdgeID = readPublicLocationID(payload.road_edge_id)
+
+    return roadEdgeID === null
+      ? `${seatName} built a road.`
+      : `${seatName} built a road on ${roadEdgeID}.`
+  }
+
+  if (eventType === 'settlement_built.v1') {
+    const settlementVertexID = readPublicLocationID(payload.settlement_vertex_id)
+
+    return settlementVertexID === null
+      ? `${seatName} built a settlement.`
+      : `${seatName} built a settlement at ${settlementVertexID}.`
+  }
+
+  if (eventType === 'city_upgraded.v1') {
+    const settlementVertexID = readPublicLocationID(payload.settlement_vertex_id)
+
+    return settlementVertexID === null
+      ? `${seatName} upgraded a settlement to a city.`
+      : `${seatName} upgraded a settlement to a city at ${settlementVertexID}.`
+  }
 
   if (eventType === 'turn_started.v1') {
     const round = payload.round
@@ -1773,6 +1802,10 @@ function eventDescription(
   }
 
   return 'This event is available in the saved history.'
+}
+
+function readPublicLocationID(value: unknown): string | null {
+  return isString(value) && value.trim() !== '' ? value.trim() : null
 }
 
 function joinLabels(labels: string[]): string {

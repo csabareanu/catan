@@ -279,14 +279,19 @@ assert_json_value "Queue game bootstrap" "$TEMP_DIR/start.json" data.lifecycle_s
 if ! repeat_status="$(request_json POST "$API_BASE_URL/api/v1/games/$game_id/run" "$TEMP_DIR/repeat-start.json" '' "$token")"; then
     fail_with_diagnostics "repeated game start request could not reach the API."
 fi
-assert_status "Repeat game start" "$repeat_status" 202 "$TEMP_DIR/repeat-start.json"
 repeat_lifecycle="$(json_value "$TEMP_DIR/repeat-start.json" data.lifecycle_status)"
-if [[ "$repeat_lifecycle" != "queued" && "$repeat_lifecycle" != "running" ]]; then
-    printf 'Repeated start returned unexpected lifecycle status: %s. Response:\n' "$repeat_lifecycle" >&2
+if [[ "$repeat_status" == 202 && ( "$repeat_lifecycle" == "queued" || "$repeat_lifecycle" == "running" ) ]]; then
+    printf 'Repeat game start: HTTP %s\n' "$repeat_status"
+    printf '  no new active bootstrap requested (status %s)\n' "$repeat_lifecycle"
+elif [[ "$repeat_status" == 200 && "$repeat_lifecycle" == "awaiting human input" ]]; then
+    printf 'Repeat game start: HTTP %s\n' "$repeat_status"
+    printf '  bootstrap already reached the saved human-input boundary\n'
+else
+    printf 'Repeat game start returned HTTP %s with unexpected lifecycle status: %s. Response:\n' \
+        "$repeat_status" "$repeat_lifecycle" >&2
     sed -n '1,160p' "$TEMP_DIR/repeat-start.json" >&2
-    fail "repeated game start was not an in-progress response."
+    fail "repeated game start did not return an idempotent in-progress or saved response."
 fi
-printf '  repeated start: no new active bootstrap requested (status %s)\n' "$repeat_lifecycle"
 
 printf 'Waiting for game %s to reach awaiting human input' "$game_id"
 poll_deadline=$((SECONDS + POLL_TIMEOUT))

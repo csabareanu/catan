@@ -6,6 +6,7 @@ use App\Models\Game;
 use App\Models\GameSnapshot;
 use App\Models\User;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request as ClientRequest;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Testing\TestResponse;
@@ -144,6 +145,211 @@ class GameTurnCommandTest extends TestCase
         $this->assertSame($nextEventSequence + 1, $game->last_event_sequence);
     }
 
+    public function test_owner_road_build_persists_payload_public_event_state_and_snapshot(): void
+    {
+        $this->assertBuildCommandPersists(
+            'build_road.v1',
+            'road_edge_id',
+            'roads',
+            ['lumber' => 1, 'brick' => 1],
+        );
+    }
+
+    public function test_owner_settlement_build_persists_payload_public_event_state_and_snapshot(): void
+    {
+        $this->assertBuildCommandPersists(
+            'build_settlement.v1',
+            'settlement_vertex_id',
+            'settlements',
+            ['lumber' => 1, 'brick' => 1, 'wool' => 1, 'grain' => 1],
+        );
+    }
+
+    public function test_owner_city_upgrade_persists_payload_public_event_state_and_snapshot(): void
+    {
+        $this->assertBuildCommandPersists(
+            'upgrade_city.v1',
+            'settlement_vertex_id',
+            'cities',
+            ['grain' => 2, 'ore' => 3],
+        );
+    }
+
+    public function test_build_idempotency_retry_requires_the_same_payload(): void
+    {
+        $owner = User::factory()->create();
+        $game = $this->fundHumanBuildState($this->gameAtNormalTurn($owner, 'action'));
+        $edgeId = $game->current_state['board']['edges'][0]['id'];
+        $payload = ['road_edge_id' => $edgeId];
+        $sequence = (string) $game->last_command_sequence;
+        $this->fakeTurnCommand($this->buildResponse($game, 'build_road.v1', $payload));
+
+        $first = $this->submit($owner, $game, 'build_road.v1', $sequence, 'retryable-build', ['payload' => $payload]);
+        $retry = $this->submit($owner, $game, 'build_road.v1', $sequence, 'retryable-build', ['payload' => $payload]);
+        $changedPayload = $this->submit(
+            $owner,
+            $game,
+            'build_road.v1',
+            $sequence,
+            'retryable-build',
+            ['payload' => ['road_edge_id' => $game->current_state['board']['edges'][1]['id']]],
+        );
+
+        $first->assertOk()->assertJsonPath('data.replayed', false);
+        $retry->assertOk()->assertJsonPath('data.replayed', true);
+        $changedPayload->assertConflict()->assertJsonPath('error.code', 'idempotency_key_reused');
+        $this->assertDatabaseCount('game_commands', 1);
+        $this->assertDatabaseCount('game_events', 1);
+        $this->assertDatabaseCount('game_snapshots', 1);
+        Http::assertSentCount(1);
+    }
+
+    public function test_build_request_rejects_missing_extra_wrong_type_and_empty_location_fields(): void
+    {
+        $owner = User::factory()->create();
+        $game = $this->gameAtNormalTurn($owner, 'action');
+        $invalidPayloads = [
+            ['build_road.v1', []],
+            ['build_road.v1', ['road_edge_id' => 'edge:valid', 'extra' => true]],
+            ['build_road.v1', ['settlement_vertex_id' => 'vertex:wrong-field']],
+            ['build_road.v1', ['road_edge_id' => 7]],
+            ['build_road.v1', ['road_edge_id' => '']],
+            ['build_road.v1', ['road_edge_id' => " \t\n"]],
+            ['build_road.v1', ['road_edge_id' => "\u{00A0}"]],
+            ['build_settlement.v1', []],
+            ['build_settlement.v1', ['settlement_vertex_id' => 'vertex:valid', 'extra' => true]],
+            ['build_settlement.v1', ['settlement_vertex_id' => 7]],
+            ['build_settlement.v1', ['settlement_vertex_id' => '']],
+            ['upgrade_city.v1', []],
+            ['upgrade_city.v1', ['settlement_vertex_id' => 'vertex:valid', 'extra' => true]],
+            ['upgrade_city.v1', ['settlement_vertex_id' => 7]],
+            ['upgrade_city.v1', ['settlement_vertex_id' => '']],
+        ];
+        $this->fakeNoTurnCommand();
+
+        foreach ($invalidPayloads as $index => [$commandType, $payload]) {
+            $response = $this->submit(
+                $owner,
+                $game,
+                $commandType,
+                (string) $game->last_command_sequence,
+                'invalid-build-'.$index,
+                ['payload' => $payload],
+            );
+
+            $response->assertUnprocessable()->assertJsonPath('error.code', 'validation_failed');
+            $fields = array_keys($response->json('error.fields'));
+            $this->assertTrue(
+                in_array('payload', $fields, true)
+                    || in_array('payload.road_edge_id', $fields, true)
+                    || in_array('payload.settlement_vertex_id', $fields, true),
+                'The validation error should identify the rejected payload field.',
+            );
+        }
+
+        $this->assertDatabaseCount('game_commands', 0);
+        Http::assertNothingSent();
+    }
+
+    public function test_illegal_build_rejection_does_not_write_partial_history(): void
+    {
+        $owner = User::factory()->create();
+        $game = $this->gameAtNormalTurn($owner, 'action');
+        $savedState = $game->current_state;
+        $this->fakeTurnCommandError('illegal_build');
+
+        $response = $this->submit(
+            $owner,
+            $game,
+            'build_road.v1',
+            (string) $game->last_command_sequence,
+            'illegal-road-build',
+            ['payload' => ['road_edge_id' => 'edge:not-on-board']],
+        );
+
+        $response->assertConflict()->assertJsonPath('error.code', 'turn_command_not_available');
+        $this->assertDatabaseCount('game_commands', 0);
+        $this->assertDatabaseCount('game_events', 0);
+        $this->assertDatabaseCount('game_snapshots', 0);
+        $this->assertSame($savedState, $game->fresh()->current_state);
+    }
+
+    public function test_build_location_id_reaches_go_without_string_trimming(): void
+    {
+        $owner = User::factory()->create();
+        $game = $this->gameAtNormalTurn($owner, 'action');
+        $locationId = $game->current_state['board']['edges'][0]['id'].' ';
+        $this->fakeTurnCommandError('illegal_build');
+
+        $response = $this->submit(
+            $owner,
+            $game,
+            'build_road.v1',
+            (string) $game->last_command_sequence,
+            'untrimmed-road-build',
+            ['payload' => ['road_edge_id' => $locationId]],
+        );
+
+        $response->assertConflict();
+        Http::assertSent(function (ClientRequest $request) use ($locationId): bool {
+            $body = json_decode($request->body());
+
+            return ($body->command->payload->road_edge_id ?? null) === $locationId;
+        });
+        $this->assertDatabaseCount('game_commands', 0);
+        $this->assertDatabaseCount('game_events', 0);
+        $this->assertDatabaseCount('game_snapshots', 0);
+    }
+
+    public function test_unavailable_engine_does_not_write_partial_build_history(): void
+    {
+        $owner = User::factory()->create();
+        $game = $this->gameAtNormalTurn($owner, 'action');
+        Http::preventStrayRequests();
+        Http::fake(function (): never {
+            throw new ConnectionException('connection refused');
+        });
+
+        $response = $this->submit(
+            $owner,
+            $game,
+            'build_road.v1',
+            (string) $game->last_command_sequence,
+            'unavailable-road-build',
+            ['payload' => ['road_edge_id' => $game->current_state['board']['edges'][0]['id']]],
+        );
+
+        $response->assertServiceUnavailable()->assertJsonPath('error.code', 'game_engine_unavailable');
+        $this->assertDatabaseCount('game_commands', 0);
+        $this->assertDatabaseCount('game_events', 0);
+        $this->assertDatabaseCount('game_snapshots', 0);
+    }
+
+    public function test_malformed_build_engine_response_does_not_write_partial_history(): void
+    {
+        $owner = User::factory()->create();
+        $game = $this->fundHumanBuildState($this->gameAtNormalTurn($owner, 'action'));
+        $edgeId = $game->current_state['board']['edges'][0]['id'];
+        $engineResponse = $this->buildResponse($game, 'build_road.v1', ['road_edge_id' => $edgeId]);
+        $engineResponse['data']['events'][0]['payload']['road_edge_id'] = 'edge:different';
+        $this->fakeTurnCommand($engineResponse);
+
+        $response = $this->submit(
+            $owner,
+            $game,
+            'build_road.v1',
+            (string) $game->last_command_sequence,
+            'mismatched-build-response',
+            ['payload' => ['road_edge_id' => $edgeId]],
+        );
+
+        $response->assertStatus(502)->assertJsonPath('error.code', 'invalid_game_engine_response');
+        $this->assertDatabaseCount('game_commands', 0);
+        $this->assertDatabaseCount('game_events', 0);
+        $this->assertDatabaseCount('game_snapshots', 0);
+        $this->assertSame($game->current_state, $game->fresh()->current_state);
+    }
+
     public function test_matching_idempotency_retry_returns_the_original_cursors_without_duplicate_history(): void
     {
         $owner = User::factory()->create();
@@ -205,6 +411,28 @@ class GameTurnCommandTest extends TestCase
 
         $response->assertConflict()->assertJsonPath('error.code', 'turn_command_not_available');
         $this->assertDatabaseCount('game_commands', 0);
+        Http::assertNothingSent();
+    }
+
+    public function test_state_v2_does_not_accept_build_commands(): void
+    {
+        $owner = User::factory()->create();
+        $game = $this->gameAtTurnReady($owner);
+        $this->fakeNoTurnCommand();
+
+        $response = $this->submit(
+            $owner,
+            $game,
+            'build_road.v1',
+            (string) $game->last_command_sequence,
+            'setup-state-build',
+            ['payload' => ['road_edge_id' => $game->current_state['board']['edges'][0]['id']]],
+        );
+
+        $response->assertConflict()->assertJsonPath('error.code', 'turn_command_not_available');
+        $this->assertDatabaseCount('game_commands', 0);
+        $this->assertDatabaseCount('game_events', 0);
+        $this->assertDatabaseCount('game_snapshots', 0);
         Http::assertNothingSent();
     }
 
@@ -331,6 +559,183 @@ class GameTurnCommandTest extends TestCase
         $this->assertDatabaseCount('game_snapshots', 0);
         $this->assertSame($savedState, $game->fresh()->current_state);
         $this->assertSame('running', $game->fresh()->lifecycle_status);
+    }
+
+    public function test_snapshot_failure_rolls_back_build_payload_event_and_state(): void
+    {
+        $owner = User::factory()->create();
+        $game = $this->fundHumanBuildState($this->gameAtNormalTurn($owner, 'action'));
+        $savedState = $game->current_state;
+        $edgeId = $game->current_state['board']['edges'][0]['id'];
+        $this->fakeTurnCommand($this->buildResponse($game, 'build_road.v1', ['road_edge_id' => $edgeId]));
+        GameSnapshot::creating(static function (): void {
+            throw new RuntimeException('snapshot persistence unavailable');
+        });
+
+        $response = $this->submit(
+            $owner,
+            $game,
+            'build_road.v1',
+            (string) $game->last_command_sequence,
+            'rollback-road-build',
+            ['payload' => ['road_edge_id' => $edgeId]],
+        );
+
+        $response->assertServerError();
+        $this->assertDatabaseCount('game_commands', 0);
+        $this->assertDatabaseCount('game_events', 0);
+        $this->assertDatabaseCount('game_snapshots', 0);
+        $this->assertSame($savedState, $game->fresh()->current_state);
+        $this->assertSame('awaiting human input', $game->fresh()->lifecycle_status);
+    }
+
+    private function assertBuildCommandPersists(string $commandType, string $locationField, string $structureField, array $costs): void
+    {
+        $owner = User::factory()->create();
+        $game = $this->fundHumanBuildState($this->gameAtNormalTurn($owner, 'action'));
+        $humanPlayer = collect($game->current_state['players'])->firstWhere('seat_number', 1);
+        $locationId = match ($commandType) {
+            'build_road.v1' => $game->current_state['board']['edges'][0]['id'],
+            'build_settlement.v1' => $game->current_state['board']['vertices'][0]['id'],
+            'upgrade_city.v1' => $humanPlayer['settlements'][0],
+        };
+        $payload = [$locationField => $locationId];
+        $eventSequence = $game->last_event_sequence + 1;
+        $commandSequence = $game->last_command_sequence + 1;
+        $engineResponse = $this->buildResponse($game, $commandType, $payload);
+        $this->fakeTurnCommand($engineResponse);
+
+        $response = $this->submit(
+            $owner,
+            $game,
+            $commandType,
+            (string) $game->last_command_sequence,
+            'human-'.str_replace('.', '-', $commandType),
+            ['payload' => $payload],
+        );
+
+        $response->assertOk()->assertExactJson([
+            'schema_version' => 'turn-command-v1',
+            'data' => [
+                'replayed' => false,
+                'lifecycle_status' => 'awaiting human input',
+                'last_command_sequence' => (string) $commandSequence,
+                'last_event_sequence' => (string) $eventSequence,
+            ],
+        ]);
+
+        $command = $game->commands()->first();
+        $this->assertSame(1, $command->acting_seat_number);
+        $this->assertSame($commandType, $command->command_type);
+        $this->assertSame($payload, $command->payload);
+        $this->assertSame($commandSequence, $command->sequence);
+
+        $event = $game->events()->first();
+        $this->assertSame($eventSequence, $event->sequence);
+        $this->assertSame(match ($commandType) {
+            'build_road.v1' => 'road_built.v1',
+            'build_settlement.v1' => 'settlement_built.v1',
+            'upgrade_city.v1' => 'city_upgraded.v1',
+        }, $event->event_type);
+        $this->assertSame(['seat_number' => 1, $locationField => $locationId], $event->payload);
+        $this->assertSame('public', $event->visibility);
+        $this->assertNull($event->visible_to_seat_number);
+
+        $snapshot = $game->snapshots()->first();
+        $this->assertSame($commandSequence, $snapshot->command_sequence);
+        $this->assertSame($eventSequence, $snapshot->event_sequence);
+        $this->assertSame('state-v3', $snapshot->state_schema_version);
+        $this->assertSame($engineResponse['data']['state'], $snapshot->state);
+        $this->assertSame($engineResponse['data']['state'], $game->fresh()->current_state);
+        $snapshotHumanPlayer = collect($snapshot->state['players'])->firstWhere('seat_number', 1);
+        $this->assertContains($locationId, $snapshotHumanPlayer[$structureField]);
+        if ($commandType === 'upgrade_city.v1') {
+            $this->assertNotContains($locationId, $snapshotHumanPlayer['settlements']);
+        }
+
+        $humanResources = $snapshotHumanPlayer['resources'];
+        foreach ($costs as $resource => $cost) {
+            $this->assertSame(10 - $cost, $humanResources[$resource]);
+        }
+
+        Http::assertSent(function (ClientRequest $request) use ($commandType, $payload): bool {
+            $body = json_decode($request->body());
+
+            return $request->method() === 'POST'
+                && $request->url() === 'http://127.0.0.1:8080/v1/turns/command'
+                && ($body->command->command_type ?? null) === $commandType
+                && ($body->command->acting_seat_number ?? null) === 1
+                && is_object($body->command->payload ?? null)
+                && get_object_vars($body->command->payload) === $payload;
+        });
+        Http::assertSentCount(1);
+    }
+
+    private function fundHumanBuildState(Game $game): Game
+    {
+        $state = $game->current_state;
+        foreach ($state['players'] as &$player) {
+            if ($player['seat_number'] === 1) {
+                foreach ($player['resources'] as $resource => $_count) {
+                    $player['resources'][$resource] = 10;
+                }
+            }
+        }
+        unset($player);
+
+        $game->forceFill(['current_state' => $state])->save();
+
+        return $game->refresh()->load('seats');
+    }
+
+    private function buildResponse(Game $game, string $commandType, array $payload): array
+    {
+        $state = $game->current_state;
+        $actingSeatNumber = 1;
+        $playerIndex = array_search($actingSeatNumber, array_column($state['players'], 'seat_number'), true);
+        $locationField = array_key_first($payload);
+        $locationId = $payload[$locationField];
+        $costs = match ($commandType) {
+            'build_road.v1' => ['lumber' => 1, 'brick' => 1],
+            'build_settlement.v1' => ['lumber' => 1, 'brick' => 1, 'wool' => 1, 'grain' => 1],
+            'upgrade_city.v1' => ['grain' => 2, 'ore' => 3],
+        };
+        foreach ($costs as $resource => $cost) {
+            $state['players'][$playerIndex]['resources'][$resource] -= $cost;
+        }
+
+        if ($commandType === 'upgrade_city.v1') {
+            $settlementIndex = array_search($locationId, $state['players'][$playerIndex]['settlements'], true);
+            array_splice($state['players'][$playerIndex]['settlements'], $settlementIndex, 1);
+        }
+        $structureField = match ($commandType) {
+            'build_road.v1' => 'roads',
+            'build_settlement.v1' => 'settlements',
+            'upgrade_city.v1' => 'cities',
+        };
+        $state['players'][$playerIndex][$structureField][] = $locationId;
+        $eventType = match ($commandType) {
+            'build_road.v1' => 'road_built.v1',
+            'build_settlement.v1' => 'settlement_built.v1',
+            'upgrade_city.v1' => 'city_upgraded.v1',
+        };
+
+        return $this->turnResponse(
+            $commandType,
+            $actingSeatNumber,
+            $state,
+            [$this->event($game->last_event_sequence + 1, $eventType, ['seat_number' => $actingSeatNumber, $locationField => $locationId])],
+        );
+    }
+
+    private function fakeTurnCommandError(string $errorCode): void
+    {
+        Http::preventStrayRequests();
+        Http::fake([
+            'http://127.0.0.1:8080/v1/turns/command' => Http::response([
+                'error' => ['code' => $errorCode, 'message' => 'The build was rejected.'],
+            ], 422),
+        ]);
     }
 
     private function gameAtTurnReady(User $owner): Game

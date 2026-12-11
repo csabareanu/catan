@@ -71,6 +71,7 @@ const TERRAIN_LEGEND: Terrain[] = [
 ]
 
 const SETTLEMENT_SHAPE_PATH = 'M-6.5 5.5V-1.5L0-7L6.5-1.5V5.5Z'
+const CITY_SHAPE_PATH = 'M-8 5.5V-1.5L-4-5L0-1.5L4-5L8-1.5V5.5Z'
 
 type EdgePoints = [ScreenPoint, ScreenPoint]
 type BoardOverlayCorner = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'
@@ -82,6 +83,7 @@ export type BoardPlayerStructures = {
   ownerLabel: string
   color: BoardPieceColor
   settlementVertexIDs: string[]
+  cityVertexIDs: string[]
   roadEdgeIDs: string[]
   recentSettlementVertexIDs?: string[]
   recentRoadEdgeIDs?: string[]
@@ -322,6 +324,10 @@ export function BoardSvg({
 
           <g className="board-setup-settlement-layer">
             {renderSetupSettlements(layout, playerStructures)}
+          </g>
+
+          <g className="board-setup-city-layer">
+            {renderSetupCities(layout, playerStructures)}
           </g>
 
           {placementChoices && (
@@ -891,6 +897,39 @@ function renderSetupSettlements(
           <path className="board-setup-settlement-roof-detail" d="M-4.7-2.4L0-6.1L4.7-2.4" />
           <rect className="board-setup-settlement-window" x="2.2" y="0.1" width="1.8" height="1.8" rx="0.35" />
           <rect className="board-setup-settlement-door" x="-1.5" y="2" width="3" height="3.5" rx="0.5" />
+        </g>
+      </g>,
+    ]
+  }))
+}
+
+function renderSetupCities(
+  layout: BoardLayout,
+  playerStructures: BoardPlayerStructures[],
+) {
+  return playerStructures.flatMap((player) => player.cityVertexIDs.flatMap((vertexID) => {
+    const point = layout.vertexPoints.get(vertexID)
+
+    if (!point) {
+      return []
+    }
+
+    return [
+      <g
+        className={`board-setup-city-owner board-piece-${player.color}`}
+        data-board-city-id={vertexID}
+        data-seat-number={player.seatNumber}
+        key={`${player.seatNumber}-${vertexID}`}
+        transform={`translate(${point.x} ${point.y})`}
+      >
+        <title>{player.ownerLabel} city</title>
+        <g className="board-setup-city-artwork" transform="scale(1.2)">
+          <path className="board-setup-city-shadow" d={CITY_SHAPE_PATH} />
+          <path className="board-setup-city-outline" d={CITY_SHAPE_PATH} />
+          <path className="board-setup-city" d={CITY_SHAPE_PATH} />
+          <path className="board-setup-city-divider" d="M0-1.5V5.5" />
+          <rect className="board-setup-city-window" x="-4.8" y="0" width="1.8" height="2" rx="0.35" />
+          <rect className="board-setup-city-window" x="3" y="0" width="1.8" height="2" rx="0.35" />
         </g>
       </g>,
     ]

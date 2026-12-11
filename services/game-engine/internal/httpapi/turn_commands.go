@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"catan.local/game-engine/internal/execution"
 )
 
 const turnCommandSchemaVersion = "1"
+
+var errInvalidTurnCommandPayload = errors.New("invalid turn command payload")
 
 type turnCommandRequest struct {
 	StateSchemaVersion string           `json:"state_schema_version"`
@@ -24,6 +27,18 @@ type turnCommandInput struct {
 	CommandType      string          `json:"command_type"`
 	ActingSeatNumber int             `json:"acting_seat_number"`
 	Payload          json.RawMessage `json:"payload"`
+}
+
+type buildRoadCommandPayload struct {
+	RoadEdgeID string `json:"road_edge_id"`
+}
+
+type buildSettlementCommandPayload struct {
+	SettlementVertexID string `json:"settlement_vertex_id"`
+}
+
+type upgradeCityCommandPayload struct {
+	SettlementVertexID string `json:"settlement_vertex_id"`
 }
 
 type turnCommandEnvelope struct {
@@ -132,6 +147,21 @@ type robberRequiredPayloadResponse struct {
 	SeatNumber int `json:"seat_number"`
 }
 
+type roadBuiltPayloadResponse struct {
+	SeatNumber int    `json:"seat_number"`
+	RoadEdgeID string `json:"road_edge_id"`
+}
+
+type settlementBuiltPayloadResponse struct {
+	SeatNumber         int    `json:"seat_number"`
+	SettlementVertexID string `json:"settlement_vertex_id"`
+}
+
+type cityUpgradedPayloadResponse struct {
+	SeatNumber         int    `json:"seat_number"`
+	SettlementVertexID string `json:"settlement_vertex_id"`
+}
+
 func turnCommand(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
@@ -160,7 +190,7 @@ func turnCommand(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", "The request body must contain a single JSON value.")
 		return
 	}
-	if !isEmptyJSONObject(request.Command.Payload) {
+	if !isBuildTurnCommandType(request.Command.CommandType) && !isEmptyJSONObject(request.Command.Payload) {
 		writeError(w, http.StatusUnprocessableEntity, "invalid_request", "Turn command payload must be an empty JSON object.")
 		return
 	}
@@ -199,9 +229,13 @@ func turnCommand(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnprocessableEntity, "invalid_state", "The supplied state is not a valid state-v3 turn state.")
 			return
 		}
-		result, err = execution.ApplyTurnCommand(state, command, request.NextEventSequence)
+		result, err = applyVersionedTurnCommand(state, command, request.Command.Payload, request.NextEventSequence)
 	}
 	if err != nil {
+		if errors.Is(err, errInvalidTurnCommandPayload) {
+			writeError(w, http.StatusUnprocessableEntity, "invalid_request", "Turn command payload does not match the command's documented fields.")
+			return
+		}
 		writeTurnCommandError(w, err)
 		return
 	}
@@ -216,6 +250,94 @@ func turnCommand(w http.ResponseWriter, r *http.Request) {
 
 func isEmptyJSONObject(raw json.RawMessage) bool {
 	return bytes.Equal(bytes.TrimSpace(raw), []byte("{}"))
+}
+
+func isBuildTurnCommandType(commandType string) bool {
+	switch commandType {
+	case execution.BuildRoadCommandType, execution.BuildSettlementCommandType, execution.UpgradeCityCommandType:
+		return true
+	default:
+		return false
+	}
+}
+
+func applyVersionedTurnCommand(state execution.TurnState, command execution.TurnCommand, rawPayload json.RawMessage, nextEventSequence int) (execution.TurnResult, error) {
+	switch command.CommandType {
+	case execution.BuildRoadCommandType:
+		var payload buildRoadCommandPayload
+		if err := decodeBuildCommandPayload(rawPayload, "road_edge_id", &payload.RoadEdgeID); err != nil {
+			return execution.TurnResult{}, err
+		}
+		if strings.TrimSpace(payload.RoadEdgeID) == "" {
+			return execution.TurnResult{}, fmt.Errorf("%w: road_edge_id is required", errInvalidTurnCommandPayload)
+		}
+		return execution.ApplyBuildRoadCommand(state, execution.BuildRoadCommand{
+			ActingSeatNumber: command.ActingSeatNumber,
+			RoadEdgeID:       payload.RoadEdgeID,
+		}, nextEventSequence)
+	case execution.BuildSettlementCommandType:
+		var payload buildSettlementCommandPayload
+		if err := decodeBuildCommandPayload(rawPayload, "settlement_vertex_id", &payload.SettlementVertexID); err != nil {
+			return execution.TurnResult{}, err
+		}
+		if strings.TrimSpace(payload.SettlementVertexID) == "" {
+			return execution.TurnResult{}, fmt.Errorf("%w: settlement_vertex_id is required", errInvalidTurnCommandPayload)
+		}
+		return execution.ApplyBuildSettlementCommand(state, execution.BuildSettlementCommand{
+			ActingSeatNumber:   command.ActingSeatNumber,
+			SettlementVertexID: payload.SettlementVertexID,
+		}, nextEventSequence)
+	case execution.UpgradeCityCommandType:
+		var payload upgradeCityCommandPayload
+		if err := decodeBuildCommandPayload(rawPayload, "settlement_vertex_id", &payload.SettlementVertexID); err != nil {
+			return execution.TurnResult{}, err
+		}
+		if strings.TrimSpace(payload.SettlementVertexID) == "" {
+			return execution.TurnResult{}, fmt.Errorf("%w: settlement_vertex_id is required", errInvalidTurnCommandPayload)
+		}
+		return execution.ApplyUpgradeCityCommand(state, execution.UpgradeCityCommand{
+			ActingSeatNumber:   command.ActingSeatNumber,
+			SettlementVertexID: payload.SettlementVertexID,
+		}, nextEventSequence)
+	default:
+		if !isEmptyJSONObject(rawPayload) {
+			return execution.TurnResult{}, fmt.Errorf("%w: this command requires an empty payload", errInvalidTurnCommandPayload)
+		}
+		return execution.ApplyTurnCommand(state, command, nextEventSequence)
+	}
+}
+
+func decodeBuildCommandPayload(raw json.RawMessage, field string, value any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errInvalidTurnCommandPayload
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	openingToken, err := decoder.Token()
+	if err != nil || openingToken != json.Delim('{') || !decoder.More() {
+		return errInvalidTurnCommandPayload
+	}
+	fieldToken, err := decoder.Token()
+	fieldName, isString := fieldToken.(string)
+	if err != nil || !isString || fieldName != field {
+		return errInvalidTurnCommandPayload
+	}
+	var rawValue json.RawMessage
+	if err := decoder.Decode(&rawValue); err != nil || json.Unmarshal(rawValue, value) != nil {
+		return errInvalidTurnCommandPayload
+	}
+	if decoder.More() {
+		return errInvalidTurnCommandPayload
+	}
+	closingToken, err := decoder.Token()
+	if err != nil || closingToken != json.Delim('}') {
+		return errInvalidTurnCommandPayload
+	}
+	var trailingValue json.RawMessage
+	if err := decoder.Decode(&trailingValue); err != io.EOF {
+		return errInvalidTurnCommandPayload
+	}
+	return nil
 }
 
 func toExecutionTurnState(request turnStateRequest) (execution.TurnState, error) {
@@ -286,6 +408,23 @@ func writeTurnCommandError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "invalid_event_sequence", "The next event sequence must be a positive, non-overflowing integer.")
 	case errors.Is(err, execution.ErrInvalidTurnState):
 		writeError(w, http.StatusUnprocessableEntity, "invalid_state", "The supplied state is not valid for the requested turn command.")
+	case errors.Is(err, execution.ErrBuildCommandRequiresHuman):
+		writeError(w, http.StatusUnprocessableEntity, "active_seat_not_human", "A build command is accepted only for a human-controlled active seat.")
+	case errors.Is(err, execution.ErrInvalidRoadBuildCommand), errors.Is(err, execution.ErrInvalidSettlementBuildCommand), errors.Is(err, execution.ErrInvalidCityUpgradeCommand):
+		writeError(w, http.StatusUnprocessableEntity, "invalid_request", "The build command payload is invalid.")
+	case errors.Is(err, execution.ErrUnknownRoadEdge),
+		errors.Is(err, execution.ErrOccupiedRoadEdge),
+		errors.Is(err, execution.ErrRoadBuildNotConnected),
+		errors.Is(err, execution.ErrRoadSupplyExhausted),
+		errors.Is(err, execution.ErrUnknownSettlementVertex),
+		errors.Is(err, execution.ErrOccupiedSettlementVertex),
+		errors.Is(err, execution.ErrAdjacentSettlement),
+		errors.Is(err, execution.ErrSettlementBuildNotConnected),
+		errors.Is(err, execution.ErrSettlementSupplyExhausted),
+		errors.Is(err, execution.ErrCityUpgradeRequiresOwnedSettlement),
+		errors.Is(err, execution.ErrCitySupplyExhausted),
+		errors.Is(err, execution.ErrInsufficientBuildResources):
+		writeError(w, http.StatusUnprocessableEntity, "illegal_build", "The requested build is not legal in the supplied state.")
 	default:
 		writeError(w, http.StatusInternalServerError, "turn_command_failed", "The turn command could not be completed.")
 	}
@@ -374,6 +513,12 @@ func toTurnEventPayloadResponse(payload execution.TurnEventPayload) (any, error)
 		}, nil
 	case execution.RobberRequiredPayload:
 		return robberRequiredPayloadResponse{SeatNumber: payload.SeatNumber}, nil
+	case execution.RoadBuiltPayload:
+		return roadBuiltPayloadResponse{SeatNumber: payload.SeatNumber, RoadEdgeID: payload.RoadEdgeID}, nil
+	case execution.SettlementBuiltPayload:
+		return settlementBuiltPayloadResponse{SeatNumber: payload.SeatNumber, SettlementVertexID: payload.SettlementVertexID}, nil
+	case execution.CityUpgradedPayload:
+		return cityUpgradedPayloadResponse{SeatNumber: payload.SeatNumber, SettlementVertexID: payload.SettlementVertexID}, nil
 	default:
 		return nil, fmt.Errorf("unsupported turn event payload %T", payload)
 	}
